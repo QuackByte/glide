@@ -15,6 +15,14 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         refreshIcon()
     }
 
+    func menuWillOpen(_ menu: NSMenu) {
+        controller.windowManager.setStatusMenuOpen(true)
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        controller.windowManager.setStatusMenuOpen(false)
+    }
+
     func refreshIcon() {
         guard let button = statusItem.button else { return }
         let problems = !controller.hotkeys.problems.isEmpty

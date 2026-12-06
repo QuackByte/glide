@@ -106,6 +106,7 @@ final class WindowManager {
     private var scratchpad: WindowID?
     private var scratchpadShown = false
     private var hoverWork: DispatchWorkItem?
+    private var isStatusMenuOpen = false
 
     /// Per-app float/tile, width and workspace rules, applied as windows appear.
     var rules = AppRules()
@@ -1344,6 +1345,15 @@ final class WindowManager {
         set { UserDefaults.standard.set(newValue, forKey: "focusFollowsMouse") }
     }
 
+    /// Opening Glide's menu cancels the old hover. After closing it, wait for fresh pointer movement.
+    func setStatusMenuOpen(_ open: Bool) {
+        isStatusMenuOpen = open
+        if open {
+            hoverWork?.cancel()
+            hoverWork = nil
+        }
+    }
+
     /// Watches the pointer while focus follows the mouse and tiling is on.
     func updateMouseMonitor() {
         let wanted = isEnabled && Self.focusFollowsMouse
@@ -1360,6 +1370,7 @@ final class WindowManager {
 
     /// Focuses the tiled window under the pointer once it rests there briefly.
     private func pointerMoved() {
+        guard !isStatusMenuOpen else { return }
         hoverWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.focusWindowUnderPointer() }
         hoverWork = work
@@ -1371,7 +1382,8 @@ final class WindowManager {
     /// in front keep the pointer to themselves.
     private func focusWindowUnderPointer() {
         // Glide's own windows (overview, Settings) keep it active while they're up.
-        guard isEnabled, !NSApp.isActive, NSEvent.pressedMouseButtons == 0, !isSwiping, motions.isEmpty, draggedWindow == nil else { return }
+        guard isEnabled, !isStatusMenuOpen, !NSApp.isActive, NSEvent.pressedMouseButtons == 0,
+              !isSwiping, motions.isEmpty, draggedWindow == nil else { return }
         let point = ScreenGeometry.axPoint(fromCocoa: NSEvent.mouseLocation)
         guard let display = DisplayGeometry.display(at: point, in: displayFrames),
               let target = frontmostWindow(at: point), target != focusedWindowID(),
