@@ -156,7 +156,7 @@ struct SettingsView: View {
                         get: { WindowManager.focusFollowsMouse },
                         set: { WindowManager.focusFollowsMouse = $0; controller.windowManager.updateMouseMonitor() }
                     ))
-                    .help("Resting the pointer on a tiled window that's fully on screen focuses it. Floating windows and the strip's edges are left alone.")
+                    .help("Resting the pointer on a floating window or a fully visible tile focuses it and brings it forward.")
                     Toggle("Animate window movement", isOn: Binding(
                         get: { WindowManager.animatesWindows },
                         set: { WindowManager.animatesWindows = $0 }
