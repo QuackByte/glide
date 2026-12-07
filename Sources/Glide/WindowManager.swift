@@ -1358,7 +1358,7 @@ final class WindowManager {
         }
     }
 
-    /// Focuses the tiled window under the pointer once it rests there briefly.
+    /// Focuses the window under the pointer once it rests there briefly.
     private func pointerMoved() {
         hoverWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.focusWindowUnderPointer() }
@@ -1366,16 +1366,20 @@ final class WindowManager {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
-    /// Only a tiled window fully on screen, and the frontmost window there, takes focus: the
-    /// strip never scrolls under the pointer, and floating windows, menus and other apps' panels
-    /// in front keep the pointer to themselves.
+    /// Only the frontmost managed window under the pointer takes focus. A tile must be fully on
+    /// screen so hover never scrolls the strip.
     private func focusWindowUnderPointer() {
         // Glide's own windows (overview, Settings) keep it active while they're up.
         guard isEnabled, !NSApp.isActive, NSEvent.pressedMouseButtons == 0, !isSwiping, motions.isEmpty, draggedWindow == nil else { return }
         let point = ScreenGeometry.axPoint(fromCocoa: NSEvent.mouseLocation)
         guard let display = DisplayGeometry.display(at: point, in: displayFrames),
-              let target = frontmostWindow(at: point), target != focusedWindowID(),
-              displays[display].spaces.active.placements().contains(where: { $0.window == target && $0.visibility == .visible }) else { return }
+              let target = frontmostWindow(at: point), windows[target] != nil, target != focusedWindowID(),
+              !hiddenWindows.contains(target), target != scratchpad || scratchpadShown else { return }
+        if displayIndex(of: target) == nil {
+            focus(target)
+            return
+        }
+        guard displays[display].spaces.active.placements().contains(where: { $0.window == target && $0.visibility == .visible }) else { return }
         focusFromOverview(target)
     }
 
