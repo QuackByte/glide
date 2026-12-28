@@ -1244,10 +1244,7 @@ final class WindowManager {
             lastApplied[id] = frame
             moves[window.pid, default: []].append((window.element, frame.origin))
         }
-        let groups = Array(moves.values)
-        DispatchQueue.concurrentPerform(iterations: groups.count) { index in
-            for (element, origin) in groups[index] { element.setPosition(origin) }
-        }
+        dispatchMoves(Array(moves.values))
     }
 
     // MARK: Focus ring, dimming and tab bars
@@ -1401,16 +1398,23 @@ final class WindowManager {
 
     /// Where each window of every display's active workspace goes now. Columns that would park or
     /// peek across a shared edge onto another display wait hidden instead.
-    private func targets() -> [(display: Int, window: WindowID, frame: CGRect, hidden: Bool)] {
+    ///
+    /// A hidden target carries the frame it would have had on screen (`animatedTo`) together with
+    /// the frame it waits in (`frame`). Sliding out is visible, so windows animate to the edge of
+    /// the screen and only then jump into the corner, where nobody looks.
+    private func targets() -> [(display: Int, window: WindowID, frame: CGRect, animatedTo: CGRect?, hidden: Bool)] {
         let frames = displayFrames
         return displays.indices.flatMap { index in
             let workspace = displays[index].spaces.active
             return workspace.placements().map { placement in
-                if placement.visibility == .hiddenTab { return (index, placement.window, placement.frame, true) }
-                if frames.count > 1, placement.visibility != .visible, DisplayGeometry.showsOnAnother(placement.frame, own: index, in: frames) {
-                    return (index, placement.window, workspace.hiddenFrame(size: placement.frame.size), true)
+                if placement.visibility == .hiddenTab {
+                    return (index, placement.window, placement.frame, nil, true)
                 }
-                return (index, placement.window, placement.frame, false)
+                if frames.count > 1, placement.visibility != .visible, DisplayGeometry.showsOnAnother(placement.frame, own: index, in: frames) {
+                    let frame = workspace.hiddenFrame(size: placement.frame.size)
+                    return (index, placement.window, frame, placement.frame, true)
+                }
+                return (index, placement.window, placement.frame, nil, false)
             }
         }
     }
@@ -1428,14 +1432,17 @@ final class WindowManager {
                 ?? lastApplied[id]
             lastApplied[id] = target.frame
             if corrected[id] != target.frame { corrected[id] = nil }
-            // Tabs switch in place: sliding in from the corner they wait in would look odd.
-            if animate, !target.hidden, !wasHidden, let from,
-               FrameAnimation.shouldAnimate(from: from, to: target.frame, in: displays[target.display].spaces.viewport) {
-                if motions[id] == nil || motions[id]?.to.size != target.frame.size {
+            // Tabs switch in place; a window leaving the strip slides to the edge first and only
+            // then jumps into its corner. Both animate to their visible frame.
+            let destination = target.animatedTo ?? target.frame
+            if animate, !wasHidden, let from,
+               FrameAnimation.shouldAnimate(from: from, to: destination, in: displays[target.display].spaces.viewport) {
+                if motions[id] == nil || motions[id]?.to.size != destination.size {
                     // Resize once up front, then only move: see FrameAnimation.frame.
-                    window.element.setSize(target.frame.size)
+                    window.element.setSize(destination.size)
                 }
-                motions[id] = Motion(from: from, to: target.frame, start: now, duration: duration)
+                motions[id] = Motion(from: from, to: destination, start: now, duration: duration,
+                                     parkAt: target.hidden ? target.frame : nil)
             } else {
                 motions[id] = nil
                 setFrame(target.frame, of: window)
@@ -1536,11 +1543,8 @@ final class WindowManager {
                 resized.append((window, target.frame))
             }
         }
-        let groups = Array(moves.values)
-        DispatchQueue.concurrentPerform(iterations: groups.count) { index in
-            for (element, origin) in groups[index] { element.setPosition(origin) }
-        }
         for (window, frame) in resized { setFrame(frame, of: window) }
+        dispatchMoves(Array(moves.values))
     }
 
     // MARK: Mouse wheel
@@ -1553,7 +1557,9 @@ final class WindowManager {
         guard isEnabled else { return }
         if !isSwiping { beginSwipe() }
         guard isSwiping else { return }
-        swipe(by: -CGFloat(notches) * swipeWorkspace.viewport.width * Self.wheelNotchFraction)
+        swipeWorkspace.scroll(by: -CGFloat(notches) * swipeWorkspace.viewport.width * Self.wheelNotchFraction)
+        // Glide each notch instead of jumping a fifth of the viewport in one frame.
+        applyLayout(duration: Self.wheelStepDuration)
         wheelSnapWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.endSwipe(velocity: 0) }
         wheelSnapWork = work
@@ -1562,6 +1568,8 @@ final class WindowManager {
 
     /// How much of the viewport one wheel notch moves the strip.
     private static let wheelNotchFraction: CGFloat = 0.2
+    /// A wheel notch glides over this long; consecutive notches retarget the glide mid-flight.
+    private static let wheelStepDuration: Double = 0.1
     /// How long the wheel must be still before the strip snaps to a column.
     private static let wheelSnapDelay: Double = 0.15
 
@@ -1572,6 +1580,9 @@ final class WindowManager {
         let to: CGRect
         let start: CFTimeInterval
         let duration: Double
+        /// Where the window parks once the slide ends: a window leaving the strip slides to the
+        /// edge of the screen first, then jumps into its corner.
+        let parkAt: CGRect?
 
         func frame(at time: CFTimeInterval) -> CGRect {
             FrameAnimation.frame(from: from, to: to, progress: (time - start) / duration)
@@ -1579,6 +1590,24 @@ final class WindowManager {
     }
 
     private var motions: [WindowID: Motion] = [:]
+    /// Whether a batch of AX moves is still in flight to the apps; animation ticks coalesce
+    /// into it instead of queueing up stale frames.
+    private var axMovesInFlight = false
+    /// AX calls block until the target app answers: moves run on background threads, one per app,
+    /// so a slow app can't stall the main thread's animation timer, focus ring or tab bars.
+    private let axMovesQueue = DispatchQueue(label: "dev.quackbyte.glide.ax-moves", qos: .userInitiated)
+
+    private func dispatchMoves(_ groups: [[(AXUIElement, CGPoint)]], completion: (() -> Void)? = nil) {
+        guard !groups.isEmpty else { completion?(); return }
+        axMovesQueue.async {
+            DispatchQueue.concurrentPerform(iterations: groups.count) { index in
+                for (element, origin) in groups[index] { element.setPosition(origin) }
+            }
+            if let completion {
+                DispatchQueue.main.async { completion() }
+            }
+        }
+    }
     private var animationTimer: Timer?
 
     private func startAnimationTimer() {
@@ -1604,17 +1633,18 @@ final class WindowManager {
             }
             if now - motion.start >= motion.duration {
                 motions[id] = nil
-                finished.append((window, motion.to))
+                finished.append((window, motion.parkAt ?? motion.to))
             } else {
                 let origin = motion.frame(at: now).origin
                 steps[window.pid, default: []].append((window.element, origin))
             }
         }
-        // AX calls block until the target app answers. Apps answer independently, so move each
-        // app's windows on its own thread; one slow app then doesn't hold the others back.
-        let groups = Array(steps.values)
-        DispatchQueue.concurrentPerform(iterations: groups.count) { index in
-            for (element, origin) in groups[index] { element.setPosition(origin) }
+        // AX calls block until the target app answers: move each app's windows on background
+        // threads instead of blocking the main thread. Overlapping ticks coalesce into the batch
+        // already in flight.
+        if !axMovesInFlight {
+            axMovesInFlight = true
+            dispatchMoves(Array(steps.values)) { [weak self] in self?.axMovesInFlight = false }
         }
 
         var learnedMinimum: Set<Int> = []
@@ -1638,7 +1668,9 @@ final class WindowManager {
         animationTimer?.invalidate()
         animationTimer = nil
         for (id, motion) in motions {
-            if let window = windows[id], !fullScreenWindows.contains(id) { setFrame(motion.to, of: window) }
+            if let window = windows[id], !fullScreenWindows.contains(id) {
+                setFrame(motion.parkAt ?? motion.to, of: window)
+            }
         }
         motions = [:]
     }
